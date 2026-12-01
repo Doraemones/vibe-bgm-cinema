@@ -20,6 +20,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+from scipy.io import wavfile
 from scipy.signal import butter, fftconvolve, lfilter
 
 SR = 48000
@@ -348,6 +349,125 @@ def ev_singularity_explosion(rng: np.random.Generator, p: dict, root: float = 6.
     return out * p.get("gain", 1.0)
 
 
+def ev_bamboo_clatter(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Resonant bamboo slip drop & wooden scroll clatter."""
+    count = int(p.get("count", 4))
+    dur = 0.25 + count * 0.09
+    n = int(dur * SR)
+    out = np.zeros((n, 2), dtype=np.float32)
+    for k in range(count):
+        pos = int((k * 0.055 + rng.uniform(0.0, 0.02)) * SR)
+        m = min(int(0.18 * SR), n - pos)
+        if m <= 32:
+            continue
+        f0 = float(p.get("freq", 680.0)) * rng.uniform(0.92, 1.15)
+        w1 = tone(f0, m / SR, 0.022, ((1.0, 1.0), (2.09, 0.55), (4.18, 0.24)), attack=0.001)[:m]
+        snap = bandpass(rng.standard_normal(m).astype(np.float32), 1400, 4600) * env_exp(m, 0.009, 0.001) * 0.42
+        hit = (w1 * 0.48 + snap) * (0.95 - 0.12 * k)
+        out[pos : pos + m] += pan_stereo(hit, float(rng.uniform(-0.45, 0.45)))
+    return out * p.get("gain", 1.0)
+
+
+def ev_brush_ink_stroke(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Calligraphy wolf-hair brush sweeping ink across textured Xuan paper."""
+    dur = float(p.get("dur", 0.55))
+    n = int(dur * SR)
+    t = np.arange(n, dtype=np.float32) / SR
+    u = t / dur
+    env = (np.sin(u * math.pi) ** 0.75) * env_exp(n, dur * 0.65, 0.015)
+    sweep = bandpass(rng.standard_normal(n).astype(np.float32), 1200.0, 4800.0) * env * 0.42
+    fiber = bandpass(rng.standard_normal(n).astype(np.float32), 320.0, 1100.0) * env * 0.28
+    harmonic = np.sin(2.0 * math.pi * (hz(12, root) * 0.5 + 140.0 * u) * t) * env * 0.08
+    pan = np.linspace(-0.35, 0.35, n, dtype=np.float32)
+    ang = (pan + 1.0) * math.pi * 0.25
+    mono = (sweep + fiber + harmonic) * p.get("gain", 1.0)
+    return np.stack([mono * np.cos(ang), mono * np.sin(ang)], axis=1).astype(np.float32)
+
+
+def _delay_shift(x: np.ndarray, shift: int) -> np.ndarray:
+    """Zero-padded causal stereo delay to prevent np.roll tail wrap-around steps."""
+    if shift <= 0 or shift >= len(x):
+        return x.copy()
+    out = np.zeros_like(x)
+    out[shift:] = x[:-shift]
+    return out
+
+
+def ev_bronze_halberd_clash(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Archaic bronze halberd draw, metallic blade ring, and heavy court impact."""
+    n = int(1.35 * SR)
+    f0 = float(p.get("freq", 510.0))
+    ring = tone(
+        f0,
+        1.35,
+        0.34,
+        ((1.0, 0.85), (2.33, 0.58), (5.25, 0.30), (7.90, 0.14)),
+        attack=0.0015,
+    )
+    slash = bandpass(rng.standard_normal(n).astype(np.float32), 1800, 6800) * env_exp(n, 0.055, 0.002) * 0.48
+    th = ev_thud(rng, {"freq": 58.0, "gain": 0.95}, root)
+    out = np.stack([ring * 0.38 + slash, _delay_shift(ring, 95) * 0.38 + slash * 0.9], axis=1)
+    out[: len(th)] += th * 0.72
+    return out * p.get("gain", 1.0)
+
+
+def ev_brazier_fire_crackle(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Roaring bronze brazier flames consuming bamboo slips with ember pops."""
+    dur = float(p.get("dur", 1.85))
+    n = int(dur * SR)
+    t = np.arange(n, dtype=np.float32) / SR
+    u = t / dur
+    env = np.sin(np.clip(u / 0.18, 0.0, 1.0) * math.pi * 0.5) * np.exp(-np.maximum(0.0, t - dur * 0.55) / 0.65)
+    rumble = bandpass(rng.standard_normal(n).astype(np.float32), 90.0, 420.0) * env * 0.48
+    hiss = bandpass(rng.standard_normal(n).astype(np.float32), 1600.0, 5800.0) * env * 0.18
+    out = np.stack([rumble + hiss, _delay_shift(rumble, 190) + _delay_shift(hiss, 130)], axis=1).astype(np.float32)
+    for _ in range(int(p.get("pops", 18))):
+        pos = int(rng.uniform(0.04, dur - 0.12) * SR)
+        m = min(int(0.045 * SR), n - pos)
+        if m <= 32:
+            continue
+        raw_pop = bandpass(rng.standard_normal(m).astype(np.float32), 2200.0, 9500.0)
+        raw_pop /= float(np.abs(raw_pop).max()) + 1e-6
+        pop = raw_pop * env_exp(m, 0.005, 0.001) * float(rng.uniform(0.24, 0.45))
+        out[pos : pos + m] += pan_stereo(pop, float(rng.uniform(-0.75, 0.75)))
+    return out * p.get("gain", 1.0)
+
+
+def ev_jade_seal_crumble(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Imperial jade seal stamp followed by crystal fractures & sifting golden dust."""
+    n = int(2.20 * SR)
+    out = np.zeros((n, 2), dtype=np.float32)
+    stamp = ev_thud(rng, {"freq": 52.0, "gain": 1.15}, root)
+    out[: len(stamp)] += stamp
+    for k, dt in enumerate((0.28, 0.52, 0.74, 0.92)):
+        cr = ev_crack(rng, {"gain": 0.95 + 0.12 * k}, root)
+        i0 = int(dt * SR)
+        out[i0 : min(n, i0 + len(cr))] += cr[: min(len(cr), n - i0)] * 0.85
+    s0 = int(0.85 * SR)
+    m = n - s0
+    ts = np.arange(m, dtype=np.float32) / SR
+    dust = bandpass(rng.standard_normal(m).astype(np.float32), 3400.0, 12500.0) * (np.sin(np.clip(ts / 0.25, 0.0, 1.0) * math.pi * 0.5) * np.exp(-ts / 0.58)) * 0.34
+    out[s0:] += np.stack([dust, _delay_shift(dust, 110)], axis=1)
+    return out * p.get("gain", 1.0)
+
+
+def ev_bronze_bell_toll(rng: np.random.Generator, p: dict, root: float = 6.0) -> np.ndarray:
+    """Solemn imperial Bianzhong bronze bell toll with rich stereo shimmer."""
+    dur = float(p.get("dur", 3.60))
+    n = int(dur * SR)
+    f0 = float(p.get("freq", hz(0, root) * 0.5))
+    ring = tone(
+        f0,
+        dur,
+        1.15,
+        ((1.0, 0.92), (1.498, 0.50), (2.01, 0.38), (2.99, 0.24), (4.16, 0.12)),
+        attack=0.003,
+    )
+    mallet = lowpass(rng.standard_normal(n).astype(np.float32), 620.0) * env_exp(n, 0.025, 0.002) * 0.36
+    stereo = np.stack([ring * 0.44 + mallet, _delay_shift(ring, 160) * 0.44 + mallet], axis=1).astype(np.float32)
+    return stereo * p.get("gain", 1.0)
+
+
 EV_MAP = {
     "tick": ev_tick,
     "tock": ev_tock,
@@ -371,6 +491,12 @@ EV_MAP = {
     "lattice_compress_zip": ev_lattice_compress_zip,
     "singularity_implode": ev_singularity_implode,
     "singularity_explosion": ev_singularity_explosion,
+    "bamboo_clatter": ev_bamboo_clatter,
+    "brush_ink_stroke": ev_brush_ink_stroke,
+    "bronze_halberd_clash": ev_bronze_halberd_clash,
+    "brazier_fire_crackle": ev_brazier_fire_crackle,
+    "jade_seal_crumble": ev_jade_seal_crumble,
+    "bronze_bell_toll": ev_bronze_bell_toll,
 }
 
 
@@ -502,11 +628,12 @@ def mix_bgm_and_foley(
     n_samples = len(bgm)
     rng = np.random.default_rng(seed)
 
-    # 1. Warm analog transient saturation on dry Foley + high-passed hall reverb
+    # 1. Warm analog transient saturation on dry Foley + high-passed hall reverb + transient knee cap
+    # (Prevents a single climax explosion transient from forcing a whole-track gain reduction.)
     drive = 1.35
     foley_warm = np.tanh(foley_dry * drive) / math.tanh(drive)
-    foley_wet = fft_reverb(foley_warm, rng, t60=1.65, wet=0.22)
-    foley_scaled = foley_wet * (10.0 ** (foley_db / 20.0))
+    foley_wet = lowpass(fft_reverb(foley_warm, rng, t60=1.65, wet=0.22), 16500.0)
+    foley_scaled = soft_knee_limit(foley_wet * (10.0 ** (foley_db / 20.0)), knee=0.48, ceiling=0.68)
 
     # 2. BGM headroom scaling (-9.5 dB default sits ~ -20 LUFS under commercial -5 dBFS tracks)
     bgm_scaled = bgm * (10.0 ** (bgm_db / 20.0))
@@ -584,35 +711,130 @@ def audit_foley_audibility(
     return ok
 
 
-def export_m4a(mixed: np.ndarray, out_m4a: Path) -> None:
-    raw_wav = out_m4a.with_name(f"_tmp_{out_m4a.stem}.wav")
-    pcm = (np.clip(mixed, -1.0, 1.0) * 32767.0).astype("<i2")
-    with wave.open(str(raw_wav), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(SR)
-        wf.writeframes(pcm.tobytes())
-    subprocess.run(
-        [
-            find_ffmpeg(),
-            "-y",
-            "-loglevel",
-            "error",
-            "-i",
-            str(raw_wav),
-            "-af",
-            "loudnorm=I=-14:TP=-1.0:LRA=11",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "256k",
-            "-ar",
-            str(SR),
-            str(out_m4a),
-        ],
-        check=True,
-    )
-    raw_wav.unlink(missing_ok=True)
+def soft_knee_limit(x: np.ndarray, knee: float = 0.62, ceiling: float = 0.84) -> np.ndarray:
+    """Keep signals below `knee` linear and smoothly saturate transients toward `ceiling`."""
+    x64 = x.astype(np.float64)
+    ax = np.abs(x64)
+    mask = ax > knee
+    if not np.any(mask):
+        return x.astype(np.float32)
+    span = max(1e-6, ceiling - knee)
+    out = x64.copy()
+    out[mask] = np.sign(x64[mask]) * (knee + span * np.tanh((ax[mask] - knee) / span))
+    return out.astype(np.float32)
+
+
+def write_pcm16_wav(arr: np.ndarray, dst_wav: Path, limit_peak: float = 0.95) -> None:
+    """Write 48 kHz stereo PCM16 WAV with transparent ffmpeg limiter guard if peak exceeds ceiling."""
+    dst_wav = Path(dst_wav)
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    pk = float(np.max(np.abs(arr))) if len(arr) else 0.0
+    if pk <= limit_peak:
+        pcm = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2")
+        with wave.open(str(dst_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(SR)
+            wf.writeframes(pcm.tobytes())
+        return
+    tmp_f32 = dst_wav.with_name(f"_tmp_{dst_wav.stem}_f32.wav")
+    wavfile.write(str(tmp_f32), SR, arr.astype(np.float32))
+    try:
+        subprocess.run(
+            [
+                find_ffmpeg(),
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(tmp_f32),
+                "-af",
+                f"alimiter=limit={limit_peak}:attack=2:release=40:level=disabled",
+                "-c:a",
+                "pcm_s16le",
+                "-ar",
+                str(SR),
+                str(dst_wav),
+            ],
+            check=True,
+        )
+    finally:
+        tmp_f32.unlink(missing_ok=True)
+
+
+def export_m4a(
+    mixed: np.ndarray,
+    out_m4a: Path,
+    target_i: float = -15.5,
+    target_tp: float = -2.8,
+) -> None:
+    """Encode mix via soft-knee pre-cap + 2-pass linear EBU R128 loudnorm into 256k AAC (TP <= -1.1 dBFS)."""
+    import re
+    out_m4a = Path(out_m4a)
+    out_m4a.parent.mkdir(parents=True, exist_ok=True)
+    guarded = soft_knee_limit(mixed, knee=0.48, ceiling=0.68)
+    raw_wav = out_m4a.with_name(f"_tmp_{out_m4a.stem}_f32.wav")
+    wavfile.write(str(raw_wav), SR, guarded.astype(np.float32))
+    ff = find_ffmpeg()
+    try:
+        p1 = subprocess.run(
+            [ff, "-y", "-i", str(raw_wav), "-af", f"loudnorm=I={target_i}:TP={target_tp}:LRA=11:print_format=json", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        tail = p1.stderr[p1.stderr.rfind("Parsed_loudnorm") :]
+        m_json = re.search(r"\{[\s\S]*?\}", tail)
+        if m_json:
+            d = json.loads(m_json.group(0))
+            flt = (
+                f"loudnorm=I={target_i}:TP={target_tp}:LRA=11"
+                f":measured_I={d['input_i']}:measured_LRA={d['input_lra']}"
+                f":measured_tp={d['input_tp']}:measured_thresh={d['input_thresh']}"
+                f":offset={d['target_offset']}:linear=true"
+            )
+        else:
+            flt = f"loudnorm=I={target_i}:TP={target_tp}:LRA=11"
+        subprocess.run(
+            [
+                ff,
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                str(raw_wav),
+                "-af",
+                flt,
+                "-c:a",
+                "aac",
+                "-b:a",
+                "256k",
+                "-ar",
+                str(SR),
+                str(out_m4a),
+            ],
+            check=True,
+        )
+    finally:
+        raw_wav.unlink(missing_ok=True)
+
+
+def export_stems_and_master(
+    mixed: np.ndarray,
+    bgm_ducked: np.ndarray,
+    foley_scaled: np.ndarray,
+    out_m4a: Path,
+    stems_dir: Path,
+) -> tuple[Path, Path]:
+    """Export lossless 48 kHz PCM16 BGM & Foley stems plus peak-safe AAC master."""
+    stems_dir = Path(stems_dir)
+    stems_dir.mkdir(parents=True, exist_ok=True)
+    stem_bgm = stems_dir / "stem_bgm_ducked.wav"
+    stem_sfx = stems_dir / "stem_sfx_foley.wav"
+    write_pcm16_wav(bgm_ducked, stem_bgm, limit_peak=0.95)
+    write_pcm16_wav(soft_knee_limit(foley_scaled, knee=0.68, ceiling=0.90), stem_sfx, limit_peak=0.95)
+    export_m4a(mixed, Path(out_m4a))
+    return stem_bgm, stem_sfx
 
 
 def export_timeline_and_srt(out_dir: Path, title: str, bgm_name: str, bpm: float, duration: float, subtitles: list[dict], prefix: str = ""):
@@ -660,11 +882,15 @@ def run_self_test() -> None:
 
     events = [
         (0.50, "sword_arrest_lock", {"gain": 1.05}),
-        (2.00, "shear", {"gain": 1.35}),
+        (1.25, "bamboo_clatter", {"count": 4, "gain": 1.15}),
+        (2.00, "bronze_halberd_clash", {"gain": 1.20}),
+        (3.10, "brush_ink_stroke", {"gain": 1.15}),
         (4.00, "freeze", {"freqs": [1760.0, 2637.0, 3520.0], "gain": 1.45}),
-        (6.00, "crack", {"gain": 1.20}),
+        (5.00, "jade_seal_crumble", {"gain": 1.20}),
+        (6.40, "brazier_fire_crackle", {"dur": 1.35, "gain": 1.25}),
         (8.05, "singularity_implode", {"dur": 0.93, "gain": 1.30}),
         (9.00, "singularity_explosion", {"gain": 1.65}),
+        (9.10, "bronze_bell_toll", {"dur": 2.40, "gain": 1.10}),
     ]
     foley_dry = render_foley_track(n, events, root_semi=6.0)
     mixed, bgm_d, foley_s = mix_bgm_and_foley(spliced, foley_dry, vacuum_windows=[(8.05, 9.00, 0.10, 0.42)])
@@ -673,10 +899,22 @@ def run_self_test() -> None:
     ok = audit_foley_audibility(foley_s, bgm_d, events, min_median_margin_db=3.5)
     assert ok, "Self-test Foley audibility margin fell below +3.5 dB"
     with tempfile.TemporaryDirectory() as td:
-        m4a = Path(td) / "selftest.m4a"
-        export_m4a(mixed, m4a)
+        td_path = Path(td)
+        m4a = td_path / "selftest.m4a"
+        stem_bgm, stem_sfx = export_stems_and_master(mixed, bgm_d, foley_s, m4a, td_path / "stems")
         assert m4a.exists() and m4a.stat().st_size > 10000
-    print(f"SELF_TEST_OK peak={pk:.4f} (no clipping)")
+        assert stem_bgm.exists() and stem_sfx.exists()
+        eb = subprocess.run(
+            [find_ffmpeg(), "-nostats", "-i", str(m4a), "-af", "ebur128=peak=true", "-f", "null", "-"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        import re
+        tp_m = re.findall(r"Peak:\s*(-?\d+(?:\.\d+)?)\s*dBFS", eb.stderr)
+        tp_db = float(tp_m[-1]) if tp_m else -99.0
+        assert tp_db <= -1.0, f"AAC True Peak too high: {tp_db:.2f} dBFS"
+        print(f"SELF_TEST_OK peak={pk:.4f} aac_tp={tp_db:.2f}dBFS (no clipping)")
 
 
 if __name__ == "__main__":
