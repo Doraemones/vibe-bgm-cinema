@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+node_modules/
+_*/
+*.mp4
+*.flac
+*.m4a
+*.wav
+.DS_Store
+Thumbs.db

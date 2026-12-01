@@ -1,0 +1,1686 @@
+﻿<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>方寸生死 · We Never 1.5× 音效增强电影引擎</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 1920px; height: 1080px; overflow: hidden; background: #050403; }
+    canvas#stage { display: block; width: 1920px; height: 1080px; }
+  </style>
+</head>
+<body>
+<canvas id="stage" width="1920" height="1080"></canvas>
+<script>
+(() => {
+  "use strict";
+  const W = 1920, H = 1080;
+  const stage = document.getElementById("stage");
+  const out = stage.getContext("2d");
+
+  const mkCanvas = (w = W, h = H) => {
+    const c = document.createElement("canvas");
+    c.width = w;
+    c.height = h;
+    return c;
+  };
+
+  // Offscreen luminous layer L + dual-radius bloom buffer + film grain buffers
+  const L = mkCanvas(W, H);
+  const lx = L.getContext("2d");
+  const small = mkCanvas(W / 4, H / 4);
+  const sx = small.getContext("2d");
+
+  const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x));
+  const lerp = (a, b, k) => a + (b - a) * k;
+  const seg = (t, a, b) => clamp((t - a) / Math.max(1e-5, b - a));
+  const smooth = (x) => x * x * (3 - 2 * x);
+  const ss = (t, a, b) => smooth(seg(t, a, b));
+  const fade = (t, a, b, fin = 0.28, fout = 0.24) => Math.min(ss(t, a, a + fin), 1 - ss(t, b - fout, b));
+  const outExpo = (x) => (x >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp(x)));
+
+  function makeRng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const SERIF = '"Noto Serif CJK SC", "Noto Serif SC", "Source Han Serif SC", "STSong", "SimSun", serif';
+  const LATIN = '"Cormorant Garamond", "Noto Serif CJK SC", Georgia, serif';
+
+  const PAL = {
+    ivory: "#F2EDE2",
+    gold: "#E8B85A",
+    goldLight: "#F7E2AF",
+    goldDim: "#A47E3C",
+    crimson: "#DF563E",
+    ice: "#7CC4DF",
+    emerald: "#74C69D",
+    ash: "#9C9488",
+  };
+
+  // Pre-build 6 deterministic film grain frames
+  const GRAINS = [];
+  {
+    const r = makeRng(20261201);
+    for (let k = 0; k < 6; k++) {
+      const c = mkCanvas(480, 270);
+      const gx = c.getContext("2d");
+      const im = gx.createImageData(480, 270);
+      for (let i = 0; i < im.data.length; i += 4) {
+        const v = 128 + (r() - 0.5) * 190;
+        im.data[i] = im.data[i + 1] = im.data[i + 2] = v;
+        im.data[i + 3] = 255;
+      }
+      gx.putImageData(im, 0, 0);
+      GRAINS.push(c);
+    }
+  }
+
+  const DUST = [];
+  {
+    const r = makeRng(19881981);
+    for (let i = 0; i < 65; i++) {
+      DUST.push({
+        x: r() * W,
+        y: r() * H,
+        vx: (r() - 0.5) * 20,
+        vy: -6 - r() * 16,
+        r: 0.7 + r() * 2.0,
+        a: 0.10 + r() * 0.25,
+        phase: r() * 6.28,
+      });
+    }
+  }
+
+  const SWORDS = [];
+  {
+    const r = makeRng(777333);
+    for (let i = 0; i < 220; i++) {
+      SWORDS.push({
+        x0: r() * W * 1.15 - W * 0.05,
+        y0: -120 - r() * 380,
+        len: 44 + r() * 76,
+        thick: 2.0 + r() * 2.2,
+        tilt: 0.24 + (r() - 0.5) * 0.08,
+        speed: 0.75 + r() * 0.55,
+        stopY: 220 + r() * 255,
+        depth: 0.35 + r() * 0.65,
+      });
+    }
+  }
+
+  const SHARDS = [];
+  {
+    const r = makeRng(994411);
+    for (let i = 0; i < 28; i++) {
+      const ang = (i / 28) * Math.PI * 2 + (r() - 0.5) * 0.14;
+      SHARDS.push({
+        ang,
+        dist: 175 + r() * 440,
+        spin: (r() - 0.5) * 2.6,
+        size: 16 + r() * 24,
+        tilt: r() * Math.PI,
+        glow: r() > 0.45,
+      });
+    }
+  }
+
+  const NEURONS = [];
+  {
+    const r = makeRng(860109);
+    for (let i = 0; i < 42; i++) {
+      const ang = r() * Math.PI * 2;
+      const d = 14 + r() * 138;
+      NEURONS.push({
+        a: ang,
+        d,
+        wob: r() * 6.28,
+        sp: 1.2 + r() * 3.2,
+        branch: r() * 0.6 - 0.3,
+      });
+    }
+  }
+
+  const IMPLODE_RAYS = [];
+  {
+    const r = makeRng(790580);
+    for (let i = 0; i < 36; i++) {
+      IMPLODE_RAYS.push({
+        ang: (i / 36) * Math.PI * 2 + (r() - 0.5) * 0.10,
+        r0: 320 + r() * 240,
+        len: 46 + r() * 88,
+        hot: r() > 0.42,
+      });
+    }
+  }
+
+  let TIMELINE = null;
+
+  function mixHex(c1, c2, k) {
+    const h = (s) => [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16)];
+    const a = h(c1), b = h(c2);
+    return `rgb(${Math.round(lerp(a[0], b[0], k))},${Math.round(lerp(a[1], b[1], k))},${Math.round(lerp(a[2], b[2], k))})`;
+  }
+
+  // 120.00 BPM kick resonance (exact 1.0x We Never phase; splice tail starts at 103.8s = 159.8 - 56s)
+  function beatPulse(t) {
+    if ((t >= 48.0 && t < 64.0) || (t >= 77.5 && t < 80.0) || t >= 103.8) return 0.0;
+    const phase = ((t - 0.25) * 2.0) % 1.0;
+    const ph = phase < 0 ? phase + 1.0 : phase;
+    return Math.pow(Math.max(0, Math.cos(ph * Math.PI * 2.0)), 6);
+  }
+
+  // Continuous warmth curve across the 105.933s compressed journey
+  function computeMood(t, opts = {}) {
+    if (opts.portrait3x4 || opts.poster16x9) return { warmth: 0.88, bloom: 0.62 };
+    let warmth = 0.92;
+    if (t >= 9.6) warmth = lerp(0.92, 0.34, ss(t, 9.6, 10.25));
+    if (t >= 16.0) warmth = lerp(0.34, 0.48, ss(t, 16.0, 17.0));
+    if (t >= 31.6) warmth = lerp(0.48, 0.06, ss(t, 31.6, 33.2));
+    if (t >= 53.2) warmth = lerp(0.06, 0.80, ss(t, 53.2, 54.8));
+    if (t >= 79.90) warmth = lerp(0.80, 0.08, ss(t, 79.90, 80.60));
+    if (t >= 85.2) warmth = lerp(0.08, 0.84, ss(t, 85.2, 87.2));
+    if (t >= 103.2) warmth = lerp(0.84, 0.42, ss(t, 103.2, 105.0));
+    const baseBloom = (t >= 32.0 && t <= 53.3) ? 0.48 : 0.62;
+    return { warmth, bloom: baseBloom + 0.14 * beatPulse(t) };
+  }
+
+  function drawBackground(ctx, t, warmth) {
+    const edge = mixHex("#03060C", "#090603", warmth);
+    const pool = mixHex("#0D1C2E", "#2C1B0D", warmth);
+    const center = mixHex("#162C42", "#472910", warmth);
+
+    const g = ctx.createRadialGradient(W * 0.5, H * 0.46, 40, W * 0.5, H * 0.46, W * 0.68);
+    g.addColorStop(0.0, center);
+    g.addColorStop(0.42, pool);
+    g.addColorStop(1.0, edge);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+
+    for (const d of DUST) {
+      const px = ((d.x + d.vx * t) % W + W) % W;
+      const py = ((d.y + d.vy * t) % H + H) % H;
+      const tw = 0.65 + 0.35 * Math.sin(t * 2.0 + d.phase);
+      ctx.fillStyle = warmth > 0.35
+        ? `rgba(232,184,90,${(d.a * tw).toFixed(3)})`
+        : `rgba(140,205,235,${(d.a * tw * 0.85).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(px, py, d.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawSpatialRing(ctx, cx, cy, r, o = {}) {
+    const {
+      tiltY = 1.0,
+      runeFill = 0.0,
+      runeColor = PAL.gold,
+      portalGlow = 0.75,
+      crackAmt = 0.0,
+      alpha = 1.0,
+      rot = 0.0,
+      dimmed = false,
+      swirlSpeed = 1.0,
+      t = 0,
+    } = o;
+
+    if (alpha <= 0.005 || r <= 1) return;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.translate(cx, cy);
+    ctx.scale(1.0, tiltY);
+
+    const aura = ctx.createRadialGradient(0, 0, r * 0.45, 0, 0, r * 1.38);
+    aura.addColorStop(0.0, portalGlow > 0.1 ? `rgba(232,184,90,${0.26 * portalGlow})` : "rgba(120,160,190,0.06)");
+    aura.addColorStop(0.58, portalGlow > 0.1 ? `rgba(232,184,90,${0.12 * portalGlow})` : "rgba(40,55,70,0.03)");
+    aura.addColorStop(1.0, "rgba(0,0,0,0)");
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 1.38, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(0, 0, r * 0.78, 0, Math.PI * 2);
+    ctx.clip();
+    const voidG = ctx.createRadialGradient(0, 0, 2, 0, 0, r * 0.82);
+    voidG.addColorStop(0.0, dimmed ? "#06080B" : "#090B10");
+    voidG.addColorStop(0.75, dimmed ? "#0B1016" : "#15110B");
+    voidG.addColorStop(1.0, dimmed ? "#14202C" : "#3A2812");
+    ctx.fillStyle = voidG;
+    ctx.fillRect(-r, -r, r * 2, r * 2);
+
+    if (portalGlow > 0.08) {
+      ctx.rotate(t * 0.65 * swirlSpeed);
+      for (let arm = 0; arm < 5; arm++) {
+        ctx.save();
+        ctx.rotate((arm * Math.PI * 2) / 5);
+        ctx.beginPath();
+        for (let k = 0; k <= 26; k++) {
+          const u = k / 26;
+          const rr = r * (0.14 + 0.62 * u);
+          const th = u * 2.5;
+          const px = Math.cos(th) * rr;
+          const py = Math.sin(th) * rr;
+          if (k === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.strokeStyle = runeFill > 0.88
+          ? `rgba(223,86,62,${0.32 * portalGlow})`
+          : `rgba(232,184,90,${0.25 * portalGlow})`;
+        ctx.lineWidth = 2.0;
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    const rimW = Math.max(8, r * 0.22);
+    const rMid = r * 0.89;
+    ctx.beginPath();
+    ctx.arc(0, 0, rMid, 0, Math.PI * 2);
+    const metal = ctx.createLinearGradient(-r, -r, r, r);
+    if (dimmed) {
+      metal.addColorStop(0.0, "#4B5662");
+      metal.addColorStop(0.5, "#1E252D");
+      metal.addColorStop(1.0, "#38434D");
+    } else {
+      metal.addColorStop(0.0, "#F7E2AF");
+      metal.addColorStop(0.32, "#A8803B");
+      metal.addColorStop(0.66, "#2D2214");
+      metal.addColorStop(1.0, "#D6AA56");
+    }
+    ctx.lineWidth = rimW;
+    ctx.strokeStyle = metal;
+    ctx.stroke();
+
+    ctx.strokeStyle = dimmed ? "rgba(140,165,185,0.45)" : "rgba(247,226,175,0.72)";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, rMid + rimW * 0.46, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(0, 0, rMid - rimW * 0.46, 0, Math.PI * 2);
+    ctx.stroke();
+
+    const litCount = Math.round(clamp(runeFill) * 64);
+    for (let i = 0; i < 64; i++) {
+      const a = -Math.PI * 0.5 + (i / 64) * Math.PI * 2 + rot;
+      const isLit = i < litCount;
+      const rIn = rMid - rimW * 0.28;
+      const rOut = rMid + (i % 4 === 0 ? rimW * 0.28 : rimW * 0.16);
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * rIn, Math.sin(a) * rIn);
+      ctx.lineTo(Math.cos(a) * rOut, Math.sin(a) * rOut);
+      ctx.lineWidth = i % 4 === 0 ? 2.4 : 1.3;
+      ctx.strokeStyle = isLit
+        ? runeColor
+        : dimmed ? "rgba(120,140,160,0.20)" : "rgba(232,184,90,0.18)";
+      ctx.stroke();
+    }
+
+    if (crackAmt > 0.01) {
+      ctx.save();
+      ctx.strokeStyle = PAL.crimson;
+      ctx.lineWidth = 2.4;
+      for (let c = 0; c < 10; c++) {
+        const ca = c * 0.628 + 0.2;
+        const reach = clamp(crackAmt * 1.4 - c * 0.06);
+        if (reach <= 0) continue;
+        ctx.beginPath();
+        ctx.moveTo(Math.cos(ca) * (rMid - rimW * 0.45), Math.sin(ca) * (rMid - rimW * 0.45));
+        ctx.lineTo(Math.cos(ca + 0.06) * rMid, Math.sin(ca + 0.06) * rMid);
+        ctx.lineTo(Math.cos(ca - 0.04) * (rMid + rimW * 0.48 * reach), Math.sin(ca - 0.04) * (rMid + rimW * 0.48 * reach));
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawIronSword(ctx, x, y, len, angle = 0, showLattice = true, alpha = 1.0) {
+    if (alpha <= 0.005) return;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+
+    ctx.fillStyle = "#8C6F3E";
+    ctx.fillRect(-len * 0.56, -4, len * 0.16, 8);
+    ctx.beginPath();
+    ctx.arc(-len * 0.58, 0, 7, 0, Math.PI * 2);
+    ctx.fillStyle = PAL.gold;
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.roundRect(-len * 0.40, -24, 11, 48, 3);
+    ctx.fillStyle = "#B89452";
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(-len * 0.36, -13);
+    ctx.lineTo(len * 0.38, -9);
+    ctx.lineTo(len * 0.52, 0);
+    ctx.lineTo(len * 0.38, 9);
+    ctx.lineTo(-len * 0.36, 13);
+    ctx.closePath();
+    const bg = ctx.createLinearGradient(0, -14, 0, 14);
+    bg.addColorStop(0, "#7C8894");
+    bg.addColorStop(0.5, "#C7D0D8");
+    bg.addColorStop(1, "#4E5863");
+    ctx.fillStyle = bg;
+    ctx.fill();
+    ctx.strokeStyle = "rgba(242,237,226,0.65)";
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    if (showLattice) {
+      ctx.save();
+      ctx.clip();
+      ctx.strokeStyle = "rgba(116,198,157,0.75)";
+      ctx.lineWidth = 1.1;
+      for (let gx = -len * 0.34; gx <= len * 0.44; gx += 16) {
+        ctx.beginPath();
+        ctx.moveTo(gx, -14);
+        ctx.lineTo(gx + 10, 14);
+        ctx.moveTo(gx + 10, -14);
+        ctx.lineTo(gx, 14);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    ctx.restore();
+  }
+
+  function drawCultivator(ctx, x, y, scale = 1.0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = "#080605";
+
+    ctx.beginPath();
+    ctx.moveTo(-42, 120);
+    ctx.quadraticCurveTo(-18, 12, -10, -45);
+    ctx.lineTo(14, -45);
+    ctx.quadraticCurveTo(26, 22, 46, 120);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(2, -64, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(0, -83, 6.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.lineWidth = 11;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#080605";
+    ctx.beginPath();
+    ctx.moveTo(8, -36);
+    ctx.lineTo(38, -82);
+    ctx.lineTo(44, -126);
+    ctx.stroke();
+
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "#5C4422";
+    ctx.beginPath();
+    ctx.moveTo(-42, 42);
+    ctx.lineTo(28, 14);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(232,184,90,0.45)";
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(2, -64, 15, -Math.PI * 0.8, 0.2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawCandle(ctx, cx, baseY, t, frozen = false, labelYear = "") {
+    ctx.save();
+    ctx.fillStyle = "#8B6933";
+    ctx.beginPath();
+    ctx.roundRect(cx - 46, baseY - 12, 92, 12, 4);
+    ctx.fill();
+    ctx.fillRect(cx - 8, baseY - 46, 16, 36);
+
+    const waxH = frozen ? 115 : Math.max(36, 115 - ((t * 6.8) % 68));
+    const waxTop = baseY - 46 - waxH;
+    const wg = ctx.createLinearGradient(cx - 18, waxTop, cx + 18, baseY - 46);
+    wg.addColorStop(0, frozen ? "#9ECAD8" : "#F3E5C8");
+    wg.addColorStop(1, frozen ? "#4A7285" : "#B89A68");
+    ctx.fillStyle = wg;
+    ctx.fillRect(cx - 18, waxTop, 36, waxH);
+
+    ctx.strokeStyle = "#1E1610";
+    ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(cx, waxTop);
+    ctx.lineTo(cx, waxTop - 10);
+    ctx.stroke();
+
+    const sway = frozen ? 0 : Math.sin(t * 9.5) * 3.5 + Math.cos(t * 14.8) * 1.8;
+    const fy = waxTop - 28;
+    const halo = ctx.createRadialGradient(cx + sway, fy, 4, cx + sway, fy, 74);
+    halo.addColorStop(0.0, frozen ? "rgba(124,196,223,0.42)" : "rgba(247,204,104,0.45)");
+    halo.addColorStop(1.0, "rgba(0,0,0,0)");
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(cx + sway, fy, 74, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.moveTo(cx, waxTop - 8);
+    ctx.bezierCurveTo(cx - 16, fy + 8, cx - 8 + sway * 0.5, fy - 12, cx + sway, fy - 24);
+    ctx.bezierCurveTo(cx + 8 + sway * 0.5, fy - 12, cx + 16, fy + 8, cx, waxTop - 8);
+    ctx.fillStyle = frozen ? "#A6E1F5" : "#FFCD66";
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.ellipse(cx + sway * 0.4, fy + 2, 4.5, 11, 0, 0, Math.PI * 2);
+    ctx.fillStyle = frozen ? "#F0FBFF" : "#FFF8E4";
+    ctx.fill();
+
+    if (labelYear) {
+      ctx.font = `600 26px ${LATIN}`;
+      ctx.textAlign = "center";
+      ctx.fillStyle = frozen ? PAL.ice : PAL.gold;
+      ctx.fillText(labelYear, cx, baseY + 46);
+    }
+    ctx.restore();
+  }
+
+  function drawLivingHeartAndNeurons(ctx, cx, cy, t, freezeMix) {
+    ctx.save();
+    ctx.translate(cx, cy);
+    const heartPhase = Math.pow(Math.max(0, Math.cos((t - 0.25) * Math.PI * 2.0)), 6);
+    const beat = 1.0 + (1.0 - freezeMix) * 0.08 * heartPhase;
+    ctx.scale(beat, beat);
+
+    ctx.beginPath();
+    ctx.moveTo(0, 74);
+    ctx.bezierCurveTo(-96, 18, -96, -74, -44, -84);
+    ctx.bezierCurveTo(-14, -90, 0, -56, 0, -56);
+    ctx.bezierCurveTo(0, -56, 14, -90, 44, -84);
+    ctx.bezierCurveTo(96, -74, 96, 18, 0, 74);
+    ctx.closePath();
+
+    const fillC = mixHex("#A63228", "#356B82", freezeMix);
+    const edgeC = mixHex("#E8B85A", "#A6E1F5", freezeMix);
+    ctx.fillStyle = fillC;
+    ctx.globalAlpha *= 0.85;
+    ctx.fill();
+    ctx.globalAlpha /= 0.85;
+    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = edgeC;
+    ctx.stroke();
+
+    for (let i = 0; i < 6; i++) {
+      const ang = -0.68 + i * 0.27;
+      const len = 96 + (i % 3) * 20;
+      const mx = 52 + Math.cos(ang) * len * 0.52;
+      const my = -16 + Math.sin(ang) * len * 0.52;
+      const ex = 52 + Math.cos(ang) * len;
+      const ey = -16 + Math.sin(ang) * len;
+      ctx.beginPath();
+      ctx.moveTo(42, -16);
+      ctx.quadraticCurveTo(mx, my - 10, ex, ey);
+      ctx.lineWidth = 2.2;
+      ctx.strokeStyle = edgeC;
+      ctx.stroke();
+
+      for (const fSign of [-1, 1]) {
+        const fa = ang + fSign * 0.34;
+        const fx = mx + Math.cos(fa) * (len * 0.56);
+        const fy = my + Math.sin(fa) * (len * 0.56);
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(fx, fy);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = edgeC;
+        ctx.stroke();
+
+        ctx.fillStyle = edgeC;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (freezeMix < 0.95) {
+        const pulsePos = ((t * 2.1 + i * 0.23) % 1.0);
+        const sx2 = lerp(42, ex, pulsePos);
+        const sy2 = lerp(-16, ey, pulsePos);
+        ctx.fillStyle = mixHex("#FFF4C2", "#A6E1F5", freezeMix);
+        ctx.globalAlpha *= (1.0 - freezeMix);
+        ctx.beginPath();
+        ctx.arc(sx2, sy2, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.globalAlpha /= (1.0 - freezeMix);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawTardigrade(ctx, cx, cy, scale, t) {
+    ctx.save();
+    ctx.translate(cx, cy + Math.sin(t * 1.8) * 8);
+    ctx.rotate(-0.18 + Math.sin(t * 1.2) * 0.04);
+    ctx.scale(scale, scale);
+
+    const aura = ctx.createRadialGradient(0, 0, 12, 0, 0, 130);
+    aura.addColorStop(0.0, "rgba(232,184,90,0.30)");
+    aura.addColorStop(1.0, "rgba(0,0,0,0)");
+    ctx.fillStyle = aura;
+    ctx.beginPath();
+    ctx.arc(0, 0, 130, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.strokeStyle = "#E5C687";
+    ctx.lineWidth = 9;
+    ctx.lineCap = "round";
+    for (let i = 0; i < 4; i++) {
+      const lx2 = -42 + i * 28;
+      ctx.beginPath();
+      ctx.moveTo(lx2, 26);
+      ctx.lineTo(lx2 - 4, 48 + Math.sin(t * 3.0 + i) * 1.5);
+      ctx.stroke();
+    }
+
+    for (let s = 3; s >= 0; s--) {
+      ctx.beginPath();
+      ctx.ellipse(-34 + s * 22, -Math.sin(s * 0.5) * 4, 34 - s * 2, 30 - s * 1.5, 0, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(185,152,92,0.45)";
+      ctx.fill();
+      ctx.lineWidth = 2.0;
+      ctx.strokeStyle = "#F2D79A";
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(54, -2, 13, 0, Math.PI * 2);
+    ctx.fillStyle = "#3A2C16";
+    ctx.fill();
+    ctx.strokeStyle = "#F7E2AF";
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(54, -2, 5, 0, Math.PI * 2);
+    ctx.fillStyle = PAL.gold;
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.font = `500 20px ${SERIF}`;
+    ctx.textAlign = "center";
+    ctx.fillStyle = PAL.goldLight;
+    ctx.fillText("水熊虫 · 隐生脱水态 (代谢 = 0)", cx, cy + 108 * scale);
+    ctx.restore();
+  }
+
+  function drawEditorialChrome(ctx, actLabel, citation, alpha = 1.0) {
+    if (alpha <= 0.01) return;
+    ctx.save();
+    ctx.globalAlpha *= alpha;
+    ctx.shadowColor = "rgba(0,0,0,0.85)";
+    ctx.shadowBlur = 10;
+
+    if (actLabel) {
+      ctx.font = `600 28px ${SERIF}`;
+      ctx.textAlign = "left";
+      ctx.fillStyle = PAL.gold;
+      ctx.fillText(actLabel, 96, 78);
+      ctx.fillStyle = "rgba(232,184,90,0.35)";
+      ctx.fillRect(96, 92, 150, 1.5);
+    }
+
+    if (citation) {
+      ctx.font = `400 20px ${SERIF}`;
+      ctx.textAlign = "right";
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText(citation, W - 96, 74);
+    }
+    ctx.restore();
+  }
+
+  function drawStyledLine(ctx, text, x, y, font, baseColor, hlText, hlType, align = "center") {
+    ctx.save();
+    ctx.font = font;
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = "rgba(0,0,0,0.92)";
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 2;
+
+    const hlColor = hlType === "crimson" ? PAL.crimson : hlType === "ice" ? PAL.ice : PAL.gold;
+    const hasHl = hlText && text.includes(hlText);
+
+    if (!hasHl) {
+      ctx.textAlign = align;
+      ctx.fillStyle = baseColor;
+      ctx.fillText(text, x, y);
+      ctx.restore();
+      return;
+    }
+
+    const idx = text.indexOf(hlText);
+    const pre = text.slice(0, idx);
+    const mid = hlText;
+    const post = text.slice(idx + mid.length);
+
+    const wPre = ctx.measureText(pre).width;
+    const wMid = ctx.measureText(mid).width;
+    const wTotal = ctx.measureText(text).width;
+
+    let curX = align === "center" ? x - wTotal * 0.5 : x;
+    ctx.textAlign = "left";
+
+    if (pre) {
+      ctx.fillStyle = baseColor;
+      ctx.fillText(pre, curX, y);
+      curX += wPre;
+    }
+    ctx.fillStyle = hlColor;
+    ctx.fillText(mid, curX, y);
+    if (hlType === "gold_underline") {
+      ctx.fillRect(curX, y + 27, wMid, 2.2);
+    }
+    curX += wMid;
+    if (post) {
+      ctx.fillStyle = baseColor;
+      ctx.fillText(post, curX, y);
+    }
+    ctx.restore();
+  }
+
+  // Brisk 1.5x blur-to-sharp Songti subtitle cadence (0.28s in / 0.24s out)
+  function drawSubtitles(ctx, t) {
+    if (!TIMELINE) return;
+    for (const sub of TIMELINE.subtitles) {
+      if (t < sub.start || t > sub.end) continue;
+      const k = fade(t, sub.start, sub.end, 0.28, 0.24);
+      if (k <= 0.01) continue;
+
+      if (sub.pos === "topleft") {
+        const k1 = clamp(ss(t, sub.start, sub.start + 0.28) * (1 - ss(t, sub.end - 0.24, sub.end)));
+        const t2Start = sub.start + (sub.delay2 || 0.65);
+        const k2 = clamp(ss(t, t2Start, t2Start + 0.30) * (1 - ss(t, sub.end - 0.24, sub.end)));
+
+        ctx.save();
+        ctx.globalAlpha = k1;
+        ctx.filter = `blur(${((1 - k1) * 6).toFixed(2)}px)`;
+        drawStyledLine(ctx, sub.line1, 132, 210, `700 48px ${SERIF}`, PAL.ivory, sub.hl, sub.hlType, "left");
+        ctx.restore();
+
+        if (sub.line2 && k2 > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = k2;
+          ctx.filter = `blur(${((1 - k2) * 6).toFixed(2)}px)`;
+          drawStyledLine(ctx, sub.line2, 132, 282, `500 44px ${SERIF}`, PAL.ivory, sub.hl, sub.hlType, "left");
+          ctx.restore();
+        }
+      } else {
+        const len = sub.line1.length;
+        const size = len > 28 ? 40 : 44;
+        ctx.save();
+        ctx.globalAlpha = k;
+        ctx.filter = `blur(${((1 - k) * 6.5).toFixed(2)}px)`;
+        drawStyledLine(ctx, sub.line1, W * 0.5, 918, `500 ${size}px ${SERIF}`, PAL.ivory, sub.hl, sub.hlType, "center");
+        ctx.restore();
+      }
+    }
+  }
+
+  function drawCovers(ctx, t, opts) {
+    if (opts.portrait3x4) {
+      drawSpatialRing(ctx, W * 0.5, 345, 228, { runeFill: 0.72, portalGlow: 0.95, t: 16.0 });
+      ctx.save();
+      const scrim = ctx.createLinearGradient(0, 480, 0, H);
+      scrim.addColorStop(0.0, "rgba(7,5,3,0)");
+      scrim.addColorStop(0.32, "rgba(7,5,3,0.78)");
+      scrim.addColorStop(1.0, "rgba(5,4,3,0.96)");
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, 480, W, H - 480);
+
+      ctx.textAlign = "center";
+      ctx.shadowColor = "rgba(0,0,0,0.92)";
+      ctx.shadowBlur = 14;
+      ctx.font = `500 22px ${LATIN}`;
+      ctx.fillStyle = PAL.ash;
+      ctx.fillText("DE FINIBUS SPATII · 极简物理志", W * 0.5, 650);
+
+      const tg = ctx.createLinearGradient(0, 695, 0, 815);
+      tg.addColorStop(0.0, "#F9ECC9");
+      tg.addColorStop(0.55, "#E8B85A");
+      tg.addColorStop(1.0, "#9E7332");
+      ctx.font = `900 102px ${SERIF}`;
+      ctx.fillStyle = tg;
+      ctx.fillText("方 寸 生 死", W * 0.5, 765);
+
+      ctx.fillStyle = PAL.gold;
+      ctx.fillRect(W * 0.5 - 230, 822, 460, 2.2);
+
+      ctx.font = `500 32px ${SERIF}`;
+      ctx.fillStyle = PAL.ivory;
+      ctx.fillText("为什么空间戒指装不下活物？", W * 0.5, 882);
+
+      ctx.font = `400 24px ${SERIF}`;
+      ctx.fillStyle = PAL.goldDim;
+      ctx.fillText("虫洞窄门 · 时间停摆 · 信息熵爆", W * 0.5, 938);
+      ctx.restore();
+      return;
+    }
+
+    drawPrologueBackdrop(ctx, 11.4, true);
+    ctx.save();
+    const tCushion = ctx.createRadialGradient(440, 415, 40, 440, 415, 520);
+    tCushion.addColorStop(0.0, "rgba(7,5,3,0.82)");
+    tCushion.addColorStop(1.0, "rgba(7,5,3,0)");
+    ctx.fillStyle = tCushion;
+    ctx.fillRect(0, 80, 980, 680);
+
+    ctx.shadowColor = "rgba(0,0,0,0.92)";
+    ctx.shadowBlur = 16;
+    ctx.textAlign = "left";
+    ctx.font = `500 24px ${LATIN}`;
+    ctx.fillStyle = PAL.ash;
+    ctx.fillText("DE FINIBUS SPATII · 无旁白科学影像", 160, 260);
+
+    const tg = ctx.createLinearGradient(0, 310, 0, 460);
+    tg.addColorStop(0.0, "#FAF0D3");
+    tg.addColorStop(0.55, "#E8B85A");
+    tg.addColorStop(1.0, "#9E7332");
+    ctx.font = `900 128px ${SERIF}`;
+    ctx.fillStyle = tg;
+    ctx.fillText("方 寸 生 死", 156, 395);
+
+    ctx.fillStyle = PAL.gold;
+    ctx.fillRect(160, 456, 620, 2.5);
+
+    ctx.font = `500 36px ${SERIF}`;
+    ctx.fillStyle = PAL.ivory;
+    ctx.fillText("为什么空间戒指能装死物，却装不下活物？", 160, 522);
+
+    ctx.font = `400 24px ${SERIF}`;
+    ctx.fillStyle = PAL.goldLight;
+    ctx.fillText("12.4 μm 虫洞喉道  ·  Δτ = 0 绝对静滞  ·  贝肯斯坦熵爆上限", 160, 582);
+    ctx.restore();
+  }
+
+  // Reusable Prologue Dusk Cliff + Swarm + Ring scene (1.5x compressed action window 0..10.25s)
+  function drawPrologueBackdrop(ctx, t, forCover = false) {
+    const hor = ctx.createRadialGradient(W * 0.70, 770, 30, W * 0.70, 770, 960);
+    hor.addColorStop(0.0, "rgba(218,136,44,0.42)");
+    hor.addColorStop(0.45, "rgba(128,70,24,0.18)");
+    hor.addColorStop(1.0, "rgba(0,0,0,0)");
+    ctx.fillStyle = hor;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.save();
+    ctx.fillStyle = "#080605";
+    ctx.beginPath();
+    ctx.moveTo(0, H);
+    ctx.lineTo(0, 860);
+    ctx.lineTo(420, 850);
+    ctx.lineTo(860, 795);
+    ctx.lineTo(1180, 725);
+    ctx.lineTo(1480, 695);
+    ctx.lineTo(1760, 735);
+    ctx.lineTo(W, 755);
+    ctx.lineTo(W, H);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    const ringX = 1358, ringY = 475;
+    const freezeP = ss(t, 1.55, 1.95);
+
+    // 220 golden sword silhouettes raining & arresting around 1.65s
+    for (let i = 0; i < SWORDS.length; i++) {
+      const s = SWORDS[i];
+      const drop = outExpo(clamp((t * s.speed) / 1.70));
+      const curY = lerp(s.y0, s.stopY, drop);
+      const curX = s.x0 - (curY - s.y0) * Math.sin(s.tilt);
+      const vib = t >= 3.55 && t < 6.65 ? Math.sin(t * 36 + i) * 1.6 : 0;
+
+      ctx.save();
+      ctx.translate(curX + vib, curY);
+      ctx.rotate(s.tilt);
+      const inQuietZone = curX < (forCover ? 890 : 800) && curY < (forCover ? 650 : 410);
+      ctx.globalAlpha *= (0.25 + 0.60 * s.depth) * (inQuietZone ? 0.14 : 1.0);
+      ctx.fillStyle = t >= 3.55 && t < 6.65 ? "#E8A25A" : "#E8B85A";
+      ctx.fillRect(-s.thick * 0.5, -s.len * 0.5, s.thick, s.len);
+      ctx.fillRect(-s.thick * 2.2, -s.len * 0.25, s.thick * 4.4, s.thick);
+      ctx.restore();
+    }
+
+    drawCultivator(ctx, 1312, 618, 1.04);
+    drawSpatialRing(ctx, ringX, ringY, 64, {
+      runeFill: 0.35 + 0.3 * freezeP,
+      portalGlow: 0.9,
+      t,
+    });
+
+    if (!forCover) {
+      // Crimson alarm shockwaves at 3.55s
+      if (t >= 3.50 && t < 6.65) {
+        const w = ss(t, 3.50, 4.65);
+        ctx.save();
+        ctx.strokeStyle = PAL.crimson;
+        ctx.globalAlpha = (1 - w) * 0.85;
+        ctx.lineWidth = 3.5;
+        ctx.beginPath();
+        ctx.arc(ringX, ringY, 64 + w * 420, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      // 6.80s..10.20s: Greatsword slides cleanly into ring while human hand recoils at 8.35s
+      if (t >= 6.80 && t <= 10.25) {
+        const enterP = ss(t, 6.90, 8.30);
+        const swordX = lerp(960, ringX - 8, enterP);
+        const swordScale = 1 - 0.85 * ss(t, 7.65, 8.30);
+        ctx.save();
+        ctx.translate(swordX, ringY - 22);
+        ctx.scale(swordScale, swordScale);
+        drawIronSword(ctx, 0, 0, 175, -0.04, true, 1 - ss(t, 8.05, 8.35));
+        ctx.restore();
+
+        const hP = ss(t, 7.55, 8.35) - 0.38 * ss(t, 8.38, 9.40);
+        const handX = lerp(1030, ringX - 96, hP);
+        const hy = ringY + 22;
+        ctx.save();
+        ctx.strokeStyle = PAL.crimson;
+        ctx.fillStyle = "rgba(223,86,62,0.30)";
+        ctx.lineWidth = 2.2;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.roundRect(handX - 104, hy - 8, 62, 16, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.roundRect(handX - 46, hy - 14, 34, 28, 9);
+        ctx.fill();
+        ctx.stroke();
+        const fingers = [
+          [-32, -14, -14, -27],
+          [-15, -11, 14, -14],
+          [-14, -4, 20, -4],
+          [-14, 4, 17, 5],
+          [-15, 10, 10, 14],
+        ];
+        ctx.lineWidth = 5.5;
+        for (const [fx0, fy0, fx1, fy1] of fingers) {
+          ctx.beginPath();
+          ctx.moveTo(handX + fx0, hy + fy0);
+          ctx.lineTo(handX + fx1, hy + fy1);
+          ctx.stroke();
+        }
+        ctx.restore();
+
+        if (t >= 8.30) {
+          const rP = ss(t, 8.30, 9.45);
+          ctx.save();
+          ctx.strokeStyle = PAL.crimson;
+          ctx.globalAlpha = 1 - rP;
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.arc(ringX - 66, ringY + 24, 18 + rP * 85, Math.PI * 0.6, Math.PI * 1.4);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+  }
+
+  function drawSceneContent(t, opts = {}) {
+    lx.setTransform(1, 0, 0, 1, 0, 0);
+    lx.clearRect(0, 0, W, H);
+
+    if (opts.portrait3x4 || opts.poster16x9) {
+      drawCovers(lx, t, opts);
+      return;
+    }
+
+    // 1. PROLOGUE (0.00 - 10.25s)
+    if (t < 10.25) {
+      const k = fade(t, 0.0, 10.25, 0.30, 0.25);
+      lx.save();
+      lx.globalAlpha = k;
+      drawPrologueBackdrop(lx, t, false);
+      lx.restore();
+      return;
+    }
+
+    // 2. TITLE CARD (10.25 - 16.25s) — ZERO SUBTITLES; 16.05-16.25s Golden Slice into Drop 1
+    if (t < 16.25) {
+      const k = fade(t, 10.25, 16.25, 0.24, 0.25);
+      lx.save();
+      lx.globalAlpha = k;
+      const lt = t - 10.25;
+
+      lx.save();
+      lx.translate(W * 0.5, 340);
+      lx.rotate(lt * 0.11);
+      for (let i = 0; i < 48; i++) {
+        const a = (i / 48) * Math.PI * 2;
+        lx.beginPath();
+        lx.moveTo(Math.cos(a) * 180, Math.sin(a) * 180);
+        lx.lineTo(Math.cos(a) * (310 + (i % 3) * 55), Math.sin(a) * (310 + (i % 3) * 55));
+        lx.strokeStyle = `rgba(232,184,90,${i % 4 === 0 ? 0.25 : 0.09})`;
+        lx.lineWidth = 1.2;
+        lx.stroke();
+      }
+      lx.restore();
+
+      drawSpatialRing(lx, W * 0.5, 340, 148, {
+        runeFill: ss(lt, 0.05, 1.8),
+        portalGlow: 0.85 + 0.15 * beatPulse(t),
+        t,
+      });
+
+      lx.save();
+      lx.globalAlpha *= ss(lt, 0.15, 0.65);
+      lx.font = `500 24px ${LATIN}`;
+      lx.textAlign = "center";
+      lx.fillStyle = PAL.ash;
+      lx.fillText("DE FINIBUS SPATII · 空间拓扑与热力学边界", W * 0.5, 118);
+      lx.restore();
+
+      // Beat-locked character slams at 11.25, 11.75, 12.25, 12.75s
+      const chars = ["方", "寸", "生", "死"];
+      const positions = [-210, -70, 70, 210];
+      const tg = lx.createLinearGradient(0, 560, 0, 685);
+      tg.addColorStop(0.0, "#FAF0D3");
+      tg.addColorStop(0.55, "#E8B85A");
+      tg.addColorStop(1.0, "#9E7332");
+      chars.forEach((ch, ci) => {
+        const cOn = 11.25 + ci * 0.50;
+        const ck = ss(t, cOn, cOn + 0.26);
+        if (ck <= 0.01) return;
+        lx.save();
+        lx.globalAlpha *= ck;
+        lx.filter = `blur(${((1 - ck) * 8).toFixed(2)}px)`;
+        lx.font = `900 124px ${SERIF}`;
+        ctxAlign(lx, "center", tg);
+        lx.shadowColor = "rgba(0,0,0,0.92)";
+        ctxGlow(lx, 18);
+        lx.fillText(ch, W * 0.5 + positions[ci], 635);
+        lx.restore();
+      });
+
+      const subK = ss(t, 13.45, 14.05);
+      if (subK > 0.01) {
+        lx.save();
+        lx.globalAlpha *= subK;
+        lx.fillStyle = "rgba(232,184,90,0.55)";
+        lx.fillRect(W * 0.5 - 220, 698, 440, 2);
+        lx.font = `500 32px ${SERIF}`;
+        lx.textAlign = "center";
+        lx.fillStyle = PAL.goldLight;
+        lx.shadowColor = "rgba(0,0,0,0.9)";
+        lx.shadowBlur = 12;
+        lx.fillText("为什么空间戒指能装死物，却装不下活物", W * 0.5, 764);
+        lx.restore();
+      }
+
+      // Golden sword draw slice across ring center right into 16.25s Drop 1
+      if (t >= 16.05) {
+        const sp = ss(t, 16.05, 16.25);
+        lx.save();
+        lx.strokeStyle = "#FFF7DB";
+        lx.lineWidth = 4.5;
+        lx.shadowColor = PAL.gold;
+        lx.shadowBlur = 22;
+        lx.beginPath();
+        lx.moveTo(W * 0.5 - 320, 440);
+        lx.lineTo(lerp(W * 0.5 - 320, W * 0.5 + 320, sp), lerp(440, 240, sp));
+        lx.stroke();
+        lx.restore();
+      }
+      lx.restore();
+      return;
+    }
+
+    // 3. ACT I: WORMHOLE THROAT SHEAR (16.25 - 32.00s, riding Drop 1!)
+    if (t < 32.00) {
+      const k = fade(t, 16.25, 32.00, 0.25, 0.30);
+      lx.save();
+      lx.globalAlpha = k;
+      drawEditorialChrome(lx, "壹 · 窄门", "Morris & Thorne · 1988 · 《时空中的虫洞》", k);
+
+      const pinch = ss(t, 19.4, 20.9);
+      const throatHalf = lerp(74, 10, pinch);
+      const cx = W * 0.5, cy = 470;
+
+      lx.save();
+      for (let ring = -6; ring <= 6; ring++) {
+        if (ring === 0) continue;
+        const dist = Math.abs(ring) / 6;
+        const xOff = ring * 105;
+        const ry = throatHalf + Math.pow(dist, 1.8) * 235;
+        const rx = lerp(16, 48, dist);
+        lx.beginPath();
+        lx.ellipse(cx + xOff, cy, rx, ry, 0, 0, Math.PI * 2);
+        lx.strokeStyle = `rgba(124,196,223,${0.14 + 0.22 * dist})`;
+        lx.lineWidth = 1.4;
+        lx.stroke();
+      }
+      for (const sign of [-1, 1]) {
+        lx.beginPath();
+        for (let sx2 = -630; sx2 <= 630; sx2 += 20) {
+          const u = Math.abs(sx2) / 630;
+          const yy = cy + sign * (throatHalf + Math.pow(u, 1.8) * 235);
+          if (sx2 === -630) lx.moveTo(cx + sx2, yy);
+          else lx.lineTo(cx + sx2, yy);
+        }
+        lx.strokeStyle = "rgba(232,184,90,0.68)";
+        lx.lineWidth = 2.4;
+        lx.stroke();
+      }
+      lx.beginPath();
+      lx.ellipse(cx, cy, 18, throatHalf + 18, 0, 0, Math.PI * 2);
+      lx.strokeStyle = t >= 29.38 ? PAL.crimson : PAL.gold;
+      lx.lineWidth = 5;
+      lx.stroke();
+      lx.restore();
+
+      // 19.45 - 23.15s: 70 μm Hair Fiber vs 12.4 μm Throat
+      const cmpK = fade(t, 19.45, 23.15, 0.30, 0.25);
+      if (cmpK > 0.01) {
+        lx.save();
+        lx.globalAlpha *= cmpK;
+        const yBar = 236;
+        const hg = lx.createLinearGradient(cx - 280, yBar - 26, cx - 196, yBar - 26);
+        hg.addColorStop(0.0, "#6E522B");
+        hg.addColorStop(0.42, "#C8A064");
+        hg.addColorStop(1.0, "#5A4222");
+        lx.fillStyle = hg;
+        lx.fillRect(cx - 280, yBar - 26, 84, 52);
+        lx.strokeStyle = PAL.goldDim;
+        lx.strokeRect(cx - 280, yBar - 26, 84, 52);
+        lx.strokeStyle = "rgba(247,226,175,0.28)";
+        for (let row = -18; row <= 18; row += 10) {
+          lx.beginPath();
+          lx.moveTo(cx - 278, yBar + row);
+          lx.quadraticCurveTo(cx - 238, yBar + row + 3, cx - 198, yBar + row);
+          lx.stroke();
+        }
+        lx.font = `500 24px ${SERIF}`;
+        lx.textAlign = "right";
+        lx.fillStyle = PAL.ivory;
+        lx.fillText("人类发丝 · 70 μm", cx - 300, yBar + 6);
+
+        lx.fillStyle = PAL.gold;
+        lx.fillRect(cx + 185, yBar - 26, 15, 52);
+        lx.font = `600 24px ${SERIF}`;
+        lx.textAlign = "left";
+        lx.fillStyle = PAL.gold;
+        lx.fillText("虫洞喉道 · 12.4 μm（细五倍）", cx + 218, yBar + 6);
+        lx.restore();
+      }
+
+      // 23.15 - 26.80s: Iron Greatsword translates intact across throat
+      const swK = fade(t, 23.15, 26.80, 0.28, 0.25);
+      if (swK > 0.01) {
+        const swP = ss(t, 23.30, 26.40);
+        const swX = lerp(cx - 480, cx + 480, swP);
+        drawIronSword(lx, swX, cy, 320, 0, true, swK);
+        if (swP > 0.52) {
+          lx.save();
+          lx.globalAlpha *= swK;
+          lx.font = `600 24px ${SERIF}`;
+          lx.textAlign = "center";
+          lx.fillStyle = PAL.emerald;
+          lx.fillText("✓ 刚性晶格完整平移", cx + 380, cy - 58);
+          lx.restore();
+        }
+      }
+
+      // 26.95 - 31.95s: Living vascular organism -> shattered right on 29.38s!
+      if (t >= 26.95) {
+        const orgK = fade(t, 26.95, 31.95, 0.25, 0.35);
+        const enterP = ss(t, 27.00, 29.35);
+        const orgX = lerp(cx - 420, cx - 28, enterP);
+        const tearP = ss(t, 29.38, 30.85);
+
+        lx.save();
+        lx.globalAlpha *= orgK;
+        if (tearP < 0.85) {
+          const stretch = 1 + tearP * 2.2;
+          lx.beginPath();
+          lx.ellipse(orgX, cy, 96 * (1 + tearP * 0.4), 56 * (1 - tearP * 0.35), 0, 0, Math.PI * 2);
+          lx.fillStyle = "rgba(180,55,40,0.28)";
+          lx.fill();
+          lx.lineWidth = 2.4;
+          lx.strokeStyle = PAL.crimson;
+          lx.stroke();
+
+          for (let v = -2; v <= 2; v++) {
+            lx.beginPath();
+            lx.moveTo(orgX - 74, cy + v * 10);
+            lx.quadraticCurveTo(orgX, cy + v * 14 * (1 - tearP * 0.5), orgX + 78 * stretch, cy + v * 4);
+            lx.strokeStyle = tearP > 0.2 ? PAL.crimson : "#FF8A65";
+            lx.lineWidth = 2.2;
+            lx.stroke();
+          }
+        }
+
+        if (t >= 29.38) {
+          const ep = ss(t, 29.38, 31.95);
+          const r = makeRng(4475);
+          for (let e = 0; e < 64; e++) {
+            const ang = (r() - 0.5) * 1.4;
+            const spd = 140 + r() * 520;
+            const ex = cx + Math.cos(ang) * spd * ep;
+            const ey = cy + Math.sin(ang) * spd * ep * 0.65;
+            lx.fillStyle = r() > 0.4 ? PAL.crimson : PAL.gold;
+            lx.globalAlpha *= (1 - ep * 0.9);
+            lx.beginPath();
+            lx.arc(ex, ey, 2 + r() * 4.5, 0, Math.PI * 2);
+            lx.fill();
+            lx.globalAlpha /= (1 - ep * 0.9);
+          }
+          lx.font = `600 24px ${SERIF}`;
+          ctxAlign(lx, "center", PAL.crimson);
+          lx.fillText("曲率梯度发散 · 拓扑撕碎", cx + 320, cy - 95);
+        }
+        lx.restore();
+      }
+
+      // 16.25 - 16.65s Drop 1 slice flash
+      if (t < 16.65) {
+        lx.fillStyle = `rgba(255,244,218,${((1 - (t - 16.25) / 0.40) * 0.55).toFixed(3)})`;
+        lx.fillRect(0, 0, W, H);
+      }
+      lx.restore();
+      return;
+    }
+
+    // 4. ACT II: PROPER TIME DILATION & 48.00s BREAKDOWN QUANTUM FREEZE (32.00 - 53.50s)
+    if (t < 53.50) {
+      const k = fade(t, 32.00, 53.50, 0.30, 0.30);
+      lx.save();
+      lx.globalAlpha = k;
+      drawEditorialChrome(lx, "贰 · 停钟", "Proper Time Dilation · dτ / dt → 0", k);
+
+      lx.save();
+      const bGrad = lx.createLinearGradient(0, 140, 0, 810);
+      bGrad.addColorStop(0.0, "rgba(232,184,90,0)");
+      bGrad.addColorStop(0.5, PAL.gold);
+      bGrad.addColorStop(1.0, "rgba(124,196,223,0)");
+      lx.strokeStyle = bGrad;
+      lx.lineWidth = 3.5;
+      lx.beginPath();
+      lx.moveTo(W * 0.5, 140);
+      lx.lineTo(W * 0.5, 810);
+      lx.stroke();
+
+      lx.font = `600 28px ${SERIF}`;
+      lx.textAlign = "center";
+      lx.fillStyle = PAL.gold;
+      lx.fillText("戒外 · 正常时间流 (dt = 1,000 yr)", W * 0.25, 188);
+      lx.fillStyle = PAL.ice;
+      lx.fillText("戒内 · 绝对静滞区 (Δτ = 0)", W * 0.75, 188);
+      lx.restore();
+
+      const years = Math.min(1000, Math.floor(ss(t, 34.5, 43.2) * 1000));
+      drawCandle(lx, W * 0.25, 650, t, false, t > 35.0 ? `${years} 年燃尽` : "时间流逝中");
+
+      if (t < 43.75) {
+        const raK = fade(t, 32.10, 43.70, 0.25, 0.25);
+        lx.save();
+        lx.globalAlpha *= raK;
+        drawCandle(lx, W * 0.75, 650, t, true, "千年无损 · 0.001 K");
+        lx.restore();
+      }
+
+      // Heart + firing neural tree (43.6 -> 48.00s) -> Instantaneous Quantum Freeze right on 48.00s Breakdown!
+      if (t >= 43.6) {
+        const rbK = fade(t, 43.6, 53.4, 0.28, 0.32);
+        const freezeMix = ss(t, 48.00, 48.45);
+        lx.save();
+        lx.globalAlpha *= rbK;
+        drawLivingHeartAndNeurons(lx, W * 0.72, 435, t, freezeMix);
+
+        lx.beginPath();
+        for (let dx = -220; dx <= 220; dx += 4) {
+          const u = (dx + 220) / 440;
+          const wave = freezeMix > 0.55 && u > 0.45
+            ? 0
+            : Math.sin((u * 18 - t * 8.5)) * Math.exp(-Math.pow((u * 3 - Math.floor(u * 3) - 0.5) * 4, 2)) * 28 * (1 - freezeMix * 0.85);
+          const py = 625 + wave;
+          if (dx === -220) lx.moveTo(W * 0.75 + dx, py);
+          else lx.lineTo(W * 0.75 + dx, py);
+        }
+        lx.strokeStyle = freezeMix > 0.5 ? PAL.ice : PAL.gold;
+        lx.lineWidth = 2.6;
+        lx.stroke();
+
+        if (t >= 47.98 && t < 50.6) {
+          const w = ss(t, 47.98, 50.2);
+          lx.beginPath();
+          lx.arc(W * 0.72, 435, 30 + w * 460, 0, Math.PI * 2);
+          lx.strokeStyle = `rgba(124,196,223,${(1 - w) * 0.90})`;
+          lx.lineWidth = 4.2;
+          lx.stroke();
+        }
+        lx.font = `600 24px ${LATIN}`;
+        lx.textAlign = "center";
+        lx.fillStyle = freezeMix > 0.5 ? PAL.ice : PAL.gold;
+        lx.fillText(freezeMix > 0.5 ? "Δψ → 0 · QUANTUM STASIS" : "ATP 10²⁰ reactions / sec", W * 0.75, 692);
+        lx.restore();
+      }
+
+      lx.restore();
+      return;
+    }
+
+    // 5. ACT III: BEKENSTEIN OVERFLOW, 79.05s IMPLOSION PINCH & 80.00s SINGULARITY EXPLOSION (53.50 - 85.50s)
+    if (t < 85.50) {
+      const k = fade(t, 53.50, 85.50, 0.30, 0.30);
+      lx.save();
+      lx.globalAlpha = k;
+      drawEditorialChrome(lx, "叁 · 满溢", "Bekenstein · 1981 · S_max = 2πkRE / (ħc)", k);
+
+      const cx = W * 0.5, cy = 445;
+
+      if (t < 80.00) {
+        const deadFill = 0.035 * ss(t, 58.25, 60.4);
+        const liveFill = 0.965 * ss(t, 64.15, 76.5);
+        const fill = clamp(deadFill + liveFill);
+        const crackAmt = ss(t, 71.2, 79.95);
+        const riserBoost = t >= 74.5 ? ss(t, 74.5, 79.2) * 1.4 : 0;
+        const vib = crackAmt > 0.08 ? Math.sin(t * 92) * (crackAmt * 6 + riserBoost * 8) * (1 - ss(t, 79.2, 79.95)) : 0;
+
+        // 79.05 - 79.98s: Dramatic gravitational inward implosion pinch before 80.00s blast!
+        const pinchP = ss(t, 79.05, 79.98);
+        const ringR = lerp(206, 44, smooth(pinchP));
+
+        drawSpatialRing(lx, cx + vib, cy + vib * 0.5, ringR, {
+          runeFill: fill,
+          runeColor: fill > 0.72 ? PAL.crimson : PAL.gold,
+          portalGlow: 0.75 + 0.35 * crackAmt + 0.25 * pinchP + 0.20 * beatPulse(t),
+          crackAmt,
+          swirlSpeed: 1 + fill * 4.5 + pinchP * 8.0,
+          t,
+        });
+
+        if (pinchP > 0.01) {
+          lx.save();
+          // Converging velocity streaks pulled violently inward into ring singularity
+          for (const ray of IMPLODE_RAYS) {
+            const curR = lerp(ray.r0, 18, smooth(pinchP));
+            const tailR = curR + ray.len * (1.0 - 0.72 * pinchP);
+            lx.beginPath();
+            lx.moveTo(cx + Math.cos(ray.ang) * tailR, cy + Math.sin(ray.ang) * tailR);
+            lx.lineTo(cx + Math.cos(ray.ang) * curR, cy + Math.sin(ray.ang) * curR);
+            lx.strokeStyle = ray.hot
+              ? `rgba(247,226,175,${(0.25 + 0.65 * pinchP).toFixed(3)})`
+              : `rgba(223,86,62,${(0.30 + 0.65 * pinchP).toFixed(3)})`;
+            lx.lineWidth = 2.0 + 1.8 * pinchP;
+            lx.stroke();
+          }
+          // Condensed horizon dot glowing at the compressed core
+          const pDot = lx.createRadialGradient(cx, cy, 2, cx, cy, 48 + 26 * pinchP);
+          pDot.addColorStop(0.0, "#FFFFFF");
+          pDot.addColorStop(0.35, "#FFE6B0");
+          pDot.addColorStop(0.70, "rgba(223,86,62,0.55)");
+          pDot.addColorStop(1.0, "rgba(0,0,0,0)");
+          lx.globalAlpha *= ss(pinchP, 0.05, 0.75);
+          lx.fillStyle = pDot;
+          lx.beginPath();
+          lx.arc(cx, cy, 48 + 26 * pinchP, 0, Math.PI * 2);
+          lx.fill();
+          lx.restore();
+        }
+
+        if (t >= 58.15) {
+          const dk = fade(t, 58.15, 79.80, 0.30, 0.25) * (1 - ss(t, 79.05, 79.75));
+          const comp = ss(t, 58.65, 61.20);
+          lx.save();
+          lx.globalAlpha *= dk;
+          const lxPos = 310, lyPos = 435;
+          const span = lerp(132, 22, comp);
+          for (let gx = -3; gx <= 3; gx++) {
+            for (let gy = -3; gy <= 3; gy++) {
+              lx.fillStyle = PAL.emerald;
+              lx.globalAlpha *= lerp(0.85, (gx === 0 && gy === 0) ? 1.0 : 0.14, comp);
+              lx.beginPath();
+              lx.arc(lxPos + gx * span * 0.34, lyPos + gy * span * 0.34, 4.5, 0, Math.PI * 2);
+              lx.fill();
+              lx.globalAlpha /= lerp(0.85, (gx === 0 && gy === 0) ? 1.0 : 0.14, comp);
+            }
+          }
+          lx.font = `600 28px ${SERIF}`;
+          lx.textAlign = "center";
+          lx.fillStyle = PAL.emerald;
+          lx.fillText("玄铁周期晶格", lxPos, 285);
+          lx.font = `700 42px ${LATIN}`;
+          lx.fillText(comp > 0.6 ? "0.8 KB" : "10²⁶ atoms", lxPos, 575);
+          lx.font = `400 20px ${SERIF}`;
+          lx.fillStyle = PAL.ash;
+          lx.fillText("只点亮 2 / 64 枚空间铭文", lxPos, 616);
+          lx.restore();
+        }
+
+        if (t >= 64.00) {
+          const nk = fade(t, 64.00, 79.80, 0.30, 0.25) * (1 - ss(t, 79.05, 79.75));
+          const chaos = ss(t, 64.20, 75.50);
+          lx.save();
+          lx.globalAlpha *= nk;
+          const nxPos = 1590, nyPos = 435;
+          for (let i = 0; i < NEURONS.length; i++) {
+            const n = NEURONS[i];
+            const ang = n.a + Math.sin(t * n.sp + n.wob) * 0.25;
+            const r = n.d * (0.55 + 0.65 * chaos);
+            lx.beginPath();
+            lx.moveTo(nxPos, nyPos);
+            lx.quadraticCurveTo(
+              nxPos + Math.cos(ang + n.branch) * r * 0.6,
+              nyPos + Math.sin(ang + n.branch) * r * 0.6,
+              nxPos + Math.cos(ang) * r,
+              nyPos + Math.sin(ang) * r
+            );
+            lx.strokeStyle = fill > 0.72 ? PAL.crimson : PAL.gold;
+            lx.lineWidth = 1.6;
+            lx.stroke();
+            lx.fillStyle = PAL.goldLight;
+            lx.beginPath();
+            lx.arc(nxPos + Math.cos(ang) * r, nyPos + Math.sin(ang) * r, 3.2, 0, Math.PI * 2);
+            ctxFill(lx);
+          }
+          lx.font = `600 28px ${SERIF}`;
+          lx.textAlign = "center";
+          lx.fillStyle = fill > 0.72 ? PAL.crimson : PAL.gold;
+          lx.fillText("生命体高维极熵", nxPos, 245);
+          lx.font = `700 40px ${LATIN}`;
+          lx.fillText(fill > 0.88 ? "S >> S_max" : `${Math.round(fill * 100)}% LOAD`, nxPos, 622);
+          lx.restore();
+        }
+
+        lx.save();
+        lx.globalAlpha *= (1 - ss(t, 79.1, 79.85));
+        lx.font = `600 26px ${LATIN}`;
+        lx.textAlign = "center";
+        lx.fillStyle = fill > 0.72 ? PAL.crimson : PAL.gold;
+        lx.fillText(`RUNE MATRIX · ${Math.round(fill * 64)} / 64`, cx, 185);
+        lx.restore();
+      } else {
+        // Phase B (80.00 - 85.50s): EXACT ON DROP 2! Blinding flash + triple blast rings + 28 bronze shards + crimson singularity
+        const dt = t - 80.00;
+        const drift = outExpo(clamp(dt / 4.8));
+
+        // Triple plasma/spacetime blast waves
+        if (dt < 2.2) {
+          for (let ringIdx = 0; ringIdx < 3; ringIdx++) {
+            const rw = ss(dt - ringIdx * 0.08, 0.0, 1.45);
+            if (rw <= 0 || rw >= 1) continue;
+            lx.save();
+            lx.strokeStyle = ringIdx === 0 ? "#FFF4D0" : ringIdx === 1 ? PAL.gold : PAL.crimson;
+            lx.globalAlpha *= (1 - rw) * (0.85 - ringIdx * 0.22);
+            lx.lineWidth = Math.max(1.5, 6.5 - rw * 5.0);
+            lx.beginPath();
+            lx.arc(cx, cy, 40 + rw * 740, 0, Math.PI * 2);
+            lx.stroke();
+            lx.restore();
+          }
+        }
+
+        for (const sh of SHARDS) {
+          const sx2 = cx + Math.cos(sh.ang) * (155 + sh.dist * drift);
+          const sy2 = cy + Math.sin(sh.ang) * (155 + sh.dist * drift);
+          lx.save();
+          lx.translate(sx2, sy2);
+          lx.rotate(sh.tilt + sh.spin * dt * 0.28);
+          lx.beginPath();
+          lx.moveTo(-sh.size, -sh.size * 0.45);
+          lx.lineTo(sh.size * 0.8, -sh.size * 0.65);
+          lx.lineTo(sh.size, sh.size * 0.55);
+          lx.lineTo(-sh.size * 0.6, sh.size * 0.75);
+          lx.closePath();
+          lx.fillStyle = "#2E2315";
+          lx.fill();
+          lx.strokeStyle = sh.glow ? PAL.crimson : PAL.goldDim;
+          lx.lineWidth = 2.0;
+          lx.stroke();
+          lx.restore();
+        }
+
+        const cK = ss(t, 80.02, 80.45);
+        const core = lx.createRadialGradient(cx, cy, 4, cx, cy, 148 * cK * (0.92 + 0.14 * beatPulse(t)));
+        core.addColorStop(0.0, "#FFFFFF");
+        core.addColorStop(0.28, PAL.crimson);
+        core.addColorStop(1.0, "rgba(0,0,0,0)");
+        lx.fillStyle = core;
+        lx.beginPath();
+        lx.arc(cx, cy, 148 * cK, 0, Math.PI * 2);
+        lx.fill();
+
+        if (dt < 0.55) {
+          lx.fillStyle = `rgba(255,244,218,${((1 - dt / 0.55) * 0.92).toFixed(3)})`;
+          lx.fillRect(0, 0, W, H);
+        }
+      }
+      lx.restore();
+      return;
+    }
+
+    // 6. ACT IV & EPILOGUE (85.50 - 105.933s)
+    const k = fade(t, 85.50, 105.933, 0.30, 0.85);
+    lx.save();
+    lx.globalAlpha = k;
+
+    if (t < 93.15) {
+      drawEditorialChrome(lx, "肆 · 洞天", "Landauer · 1961 · 开放耗散系统排熵", k);
+
+      drawSpatialRing(lx, 490, 465, 162, {
+        runeFill: 0.04,
+        dimmed: true,
+        portalGlow: 0.08,
+        t,
+      });
+      lx.save();
+      lx.textAlign = "center";
+      lx.font = `600 32px ${SERIF}`;
+      lx.fillStyle = PAL.ash;
+      lx.fillText("储物戒 · 只读死盘", 490, 688);
+      lx.font = `400 22px ${LATIN}`;
+      lx.fillText("0 W · NO CLOCK · CLOSED", 490, 728);
+      lx.restore();
+
+      const dx = 1360, dy = 465, dr = 228;
+      const sunFlare = t >= 89.35 ? 1.0 + 0.35 * ss(t, 89.35, 90.40) : 1.0;
+      lx.save();
+      lx.beginPath();
+      lx.arc(dx, dy, dr, 0, Math.PI * 2);
+      const dBg = lx.createRadialGradient(dx, dy - 75, 15, dx, dy, dr);
+      dBg.addColorStop(0.0, "#384B36");
+      dBg.addColorStop(1.0, "#0F1D19");
+      lx.fillStyle = dBg;
+      lx.fill();
+      lx.strokeStyle = PAL.gold;
+      lx.lineWidth = 3.2;
+      lx.stroke();
+
+      lx.save();
+      lx.clip();
+      const sunG = lx.createRadialGradient(dx, dy - 110, 4, dx, dy - 110, 68 * sunFlare);
+      sunG.addColorStop(0.0, "#FFF9DF");
+      sunG.addColorStop(0.4, PAL.gold);
+      sunG.addColorStop(1.0, "rgba(232,184,90,0)");
+      lx.fillStyle = sunG;
+      lx.beginPath();
+      lx.arc(dx, dy - 110, 68 * sunFlare, 0, Math.PI * 2);
+      lx.fill();
+
+      lx.fillStyle = "#1F3B2C";
+      lx.beginPath();
+      lx.moveTo(dx - dr, dy + 160);
+      lx.lineTo(dx - 110, dy - 20);
+      lx.lineTo(dx - 20, dy + 65);
+      lx.lineTo(dx + 85, dy - 38);
+      lx.lineTo(dx + dr, dy + 160);
+      lx.closePath();
+      lx.fill();
+
+      for (let p = 0; p < 14; p++) {
+        const u = ((t * 0.6 + p / 14) % 1);
+        const rx = dx + Math.sin(u * 5) * 24;
+        const ry = dy + 10 + u * 165;
+        lx.fillStyle = "rgba(124,196,223,0.75)";
+        lx.beginPath();
+        lx.arc(rx, ry, 3.2, 0, Math.PI * 2);
+        lx.fill();
+      }
+      lx.restore();
+
+      for (let v = 0; v < 6; v++) {
+        const a = t * 0.50 + (v * Math.PI) / 3;
+        const vr = dr + 18 + ((t * 42 + v * 12) % 44);
+        lx.strokeStyle = `rgba(116,198,157,${1 - (vr - dr - 18) / 44})`;
+        lx.lineWidth = 2;
+        lx.beginPath();
+        lx.arc(dx, dy, vr, a, a + 0.38);
+        lx.stroke();
+      }
+
+      lx.textAlign = "center";
+      lx.font = `600 32px ${SERIF}`;
+      lx.fillStyle = PAL.gold;
+      lx.fillText("洞天仙府 · 活的开放生态", dx, 738);
+      lx.font = `400 22px ${LATIN}`;
+      lx.fillStyle = PAL.emerald;
+      lx.fillText("SOLAR 5,778 K · ENTROPY VENT ACTIVE (dS < 0)", dx, 776);
+      lx.restore();
+    } else {
+      drawEditorialChrome(lx, t < 103.4 ? "尾 · 回环" : "", "", k);
+      const isEndCard = t >= 103.40;
+      const ringY = isEndCard ? 365 : 445;
+      drawSpatialRing(lx, W * 0.5, ringY, isEndCard ? 168 : 200, {
+        runeFill: isEndCard ? 0.50 : 0.35 + 0.15 * Math.sin(t * 2.8),
+        portalGlow: 0.78 + 0.15 * beatPulse(t),
+        t,
+      });
+
+      if (t >= 97.35 && t < 103.40) {
+        const tP = ss(t, 97.35, 99.60);
+        const tk = fade(t, 97.35, 103.40, 0.30, 0.25);
+        lx.save();
+        lx.globalAlpha *= tk;
+        drawTardigrade(lx, lerp(390, 585, tP), lerp(550, 445, tP), 1.15, t);
+        lx.restore();
+      }
+
+      if (isEndCard) {
+        const ek = ss(t, 103.40, 104.25);
+        lx.save();
+        lx.globalAlpha *= ek;
+        lx.textAlign = "center";
+        lx.shadowColor = "rgba(0,0,0,0.9)";
+        lx.shadowBlur = 12;
+
+        lx.font = `900 72px ${SERIF}`;
+        lx.fillStyle = PAL.gold;
+        lx.fillText("方 寸 生 死", W * 0.5, 650);
+
+        lx.fillStyle = "rgba(232,184,90,0.45)";
+        lx.fillRect(W * 0.5 - 220, 688, 440, 1.5);
+
+        lx.font = `400 22px ${LATIN}`;
+        lx.fillStyle = PAL.ash;
+        lx.fillText("BGM: kitt - We Never (120 BPM · 1.5x Cut)  |  BIBLIOGRAPHY", W * 0.5, 742);
+        lx.font = `400 21px ${SERIF}`;
+        lx.fillText("Morris & Thorne (1988) · Wormholes in Spacetime, Am. J. Phys. 56", W * 0.5, 790);
+        lx.fillText("Bekenstein (1981) · Universal Upper Bound on Entropy, Phys. Rev. D 23", W * 0.5, 828);
+        lx.fillText("Schrödinger (1944) · What is Life?  |  Landauer (1961) · IBM J. Res. Dev. 5", W * 0.5, 866);
+        lx.restore();
+      }
+    }
+    lx.restore();
+  }
+
+  function ctxAlign(ctx, a, s) { ctx.textAlign = a; ctx.fillStyle = s; }
+  function ctxGlow(ctx, b) { ctx.shadowBlur = b; }
+  function ctxFill(ctx) { ctx.fill(); }
+
+  window.seekTo = function (t, opts = {}) {
+    if (!TIMELINE) return;
+    t = clamp(t, 0, TIMELINE.duration);
+    const { warmth, bloom } = computeMood(t, opts);
+
+    out.setTransform(1, 0, 0, 1, 0, 0);
+    out.globalCompositeOperation = "source-over";
+    out.globalAlpha = 1;
+    out.filter = "none";
+    drawBackground(out, t, warmth);
+
+    drawSceneContent(t, opts);
+    out.drawImage(L, 0, 0);
+
+    sx.setTransform(1, 0, 0, 1, 0, 0);
+    sx.clearRect(0, 0, W / 4, H / 4);
+    sx.filter = "blur(3px)";
+    sx.drawImage(L, 0, 0, W / 4, H / 4);
+    sx.filter = "none";
+    out.globalCompositeOperation = "lighter";
+    out.globalAlpha = 0.36 * bloom;
+    out.drawImage(small, 0, 0, W, H);
+
+    sx.clearRect(0, 0, W / 4, H / 4);
+    sx.filter = "blur(11px)";
+    sx.drawImage(L, 0, 0, W / 4, H / 4);
+    sx.filter = "none";
+    out.globalAlpha = 0.28 * bloom;
+    out.drawImage(small, 0, 0, W, H);
+
+    out.globalCompositeOperation = "source-over";
+    out.globalAlpha = 1;
+
+    const vig = out.createRadialGradient(W * 0.5, H * 0.48, H * 0.32, W * 0.5, H * 0.5, W * 0.66);
+    vig.addColorStop(0.0, "rgba(0,0,0,0)");
+    vig.addColorStop(1.0, "rgba(2,3,6,0.52)");
+    out.fillStyle = vig;
+    out.fillRect(0, 0, W, H);
+
+    const frameIdx = Math.round(t * (TIMELINE.fps || 30));
+    out.globalCompositeOperation = "overlay";
+    out.globalAlpha = 0.04;
+    out.drawImage(GRAINS[frameIdx % GRAINS.length], 0, 0, W, H);
+    out.globalCompositeOperation = "source-over";
+    out.globalAlpha = 1;
+
+    if (!opts.hideSub && !opts.portrait3x4 && !opts.poster16x9) {
+      drawSubtitles(out, t);
+    }
+  };
+
+  async function init() {
+    const resp = await fetch("./spatial_ring_timeline.json");
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} loading timeline_wenever_15x.json`);
+    TIMELINE = await resp.json();
+    try {
+      await document.fonts.ready;
+      await Promise.all([
+        document.fonts.load(`500 44px ${SERIF}`, "空间戒指装不下活物"),
+        document.fonts.load(`900 120px ${SERIF}`, "方寸生死"),
+        document.fonts.load(`500 28px ${LATIN}`, "DE FINIBUS SPATII"),
+      ]);
+    } catch (_) {}
+    window.__STAGE_READY = true;
+    window.seekTo(0);
+  }
+
+  init().catch((err) => {
+    console.error("stage_wenever_15x init failed:", err);
+    window.__STAGE_ERROR = String(err);
+  });
+})();
+</script>
+</body>
+</html>
+
